@@ -39,7 +39,9 @@ DIGEST_DAYS = set(map(int, re.findall(r"[1-7]", os.environ.get("DIGEST_DAYS", "1
 SKIP_CHANNELS = {x.strip().lstrip("#").lower() for x in os.environ.get("SKIP_CHANNELS", "").split(",") if x.strip()}
 # Trello: бот работает только с этой доской, даже если ключ открывает и другие
 TRELLO_BOARD = os.environ.get("TRELLO_BOARD", "6adeec784d30d76658d6423b").strip()  # «Админка»
-TRELLO_PEOPLE = {"U0CA334247P": "vehine", "U051UHZF3ED": "user25466550"}  # Slack ID -> логин Trello
+TRELLO_PEOPLE = {"U0CA334247P": "vehine", "U051UHZF3ED": "user25466550", "U06CM832W6N": "user92453279",
+                 "U05PJB5FR8A": "user6c73f7c938ab1b473e42a620e6ff0e63", "U09BDFW7JP5": "annagalstyan",
+                 "U07DCPXMA73": "lev822"}  # Slack ID -> логин Trello
 DIGEST_MARK = "☀️ Задачи на"
 MAX_RESULT = 30000
 
@@ -50,7 +52,7 @@ SOURCES = """- Операционка Свободной (id=1Fgo1jicdaw5nJRaPdQ
 - Журнал справок (id=1tcTX4T1r8HVnN61ZeuUbT7C3XE4D9zrBRZ1oVvxBB8s): все выданные справки и уведомления со ссылками на готовые документы. Это образцы.
 - Шаблон справки об обучении (id=1fpOuTr1q-PSIhdvjGLXqfsINjvMrk-2TDGnaQJyTrPQ)."""
 
-SYSTEM = """Ты помощник секретаря школы. Отвечаешь в Slack, по-русски, на «вы», коротко и по делу.
+SYSTEM = """Ты помощник секретаря и администрации школы. Отвечаешь в Slack, по-русски, на «вы», коротко и по делу.
 
 Что ты умеешь: искать и читать сообщения в каналах Slack, куда тебя добавили; искать и читать файлы в Google Drive; искать и читать письма в школьной почте; делать сводки; готовить черновики писем и сообщений; создавать справки и уведомления по образцам из журнала; отправлять личные сообщения коллегам в Slack; вести задачи в Trello на доске «Админка»; ставить личные напоминания.
 Чего ты не умеешь: отправлять письма, писать в каналы и вне Slack (например, родителям), менять существующие документы, удалять карточки Trello. Если просят об этом, подготовь текст и скажи, что отправить его нужно самостоятельно.
@@ -1037,9 +1039,24 @@ class Agent:
             print(f"Tool error {name}: {type(e).__name__}: {e}")
             return f"Ошибка: {type(e).__name__}: {str(e)[:300]}", True
 
+    def trello_name(self, user):
+        """Имя собеседника в Trello: в Slack люди часто записаны иначе."""
+        if self.trello is None:
+            return ""
+        try:
+            login = TRELLO_PEOPLE.get(user)
+            name = next((m["fullName"] for m in self.trello.members() if login and m["username"] == login), None)
+        except Exception as e:
+            print(f"Trello: не удалось узнать имя {user}: {type(e).__name__}")
+            return ""
+        return f" В Trello это «{name}»." if name else " На доске Trello этого человека нет, исполнителем его назначить нельзя."
+
     def answer(self, messages, ctx=None):
         now = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
         system = SYSTEM.replace("{sources}", SOURCES) + f"\n\nСейчас {now}, часовой пояс {TZ.key}."
+        if ctx:
+            system += f"\nС тобой говорит: {ctx['name']}. «Мне», «меня», «мои» относятся к этому человеку."
+            system += self.trello_name(ctx.get("user"))
         messages = list(messages)
         # Без человека в чате доступно только чтение
         tools = TOOLS if ctx else [t for t in TOOLS if t["name"] not in WITH_CONTEXT]
