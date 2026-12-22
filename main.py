@@ -1,6 +1,7 @@
-"""Slack-помощник секретаря. Только читает Slack и Google Drive, ничего не меняет."""
+"""Slack-помощник секретаря. Только читает Slack, Google Drive и почту, ничего не меняет."""
+import base64
+import html
 import io
-import json
 import os
 import re
 import sys
@@ -22,12 +23,27 @@ ALLOWED = set(re.findall(r"[UW][A-Z0-9]+", os.environ.get("ALLOWED_USERS", "")))
 MAX_STEPS = 12
 MAX_RESULT = 30000
 
+# Главные источники. Бот читает их вживую: правки в документах видны ему сразу.
+SOURCES = """- Операционка Свободной (id=1Fgo1jicdaw5nJRaPdQtZAY3IHkCx9V0zvYCDgS0Xd68): правила общения с родителями, сроки ответа, приём и отказ, документы для договора, онбординг, оплата, контакты, чаты. Там же ссылки на матрицу помощи и шаблоны ответов.
+- Staff Handbook (id=1Y1op3Xfau1L2NTcEnEjC_G4qz54YpjLIWpZRBrxyLlI): правила для сотрудников, безопасность, больничные, каникулы, факультативы, мероприятия.
+- Информация об учащихся 26/27 (id=1mfvMt2Z9IHjJ6DQcLH5_DS3E7_gsjjXXAukOiymqDe4): таблица, лист на каждый класс. Дети, даты рождения, контакты родителей, здоровье и особенности.
+- Журнал справок (id=1tcTX4T1r8HVnN61ZeuUbT7C3XE4D9zrBRZ1oVvxBB8s): все выданные справки и уведомления со ссылками на готовые документы. Это образцы.
+- Шаблон справки об обучении (id=1fpOuTr1q-PSIhdvjGLXqfsINjvMrk-2TDGnaQJyTrPQ)."""
+
 SYSTEM = """Ты помощник секретаря школы. Отвечаешь в Slack, по-русски, на «вы», коротко и по делу.
 
-Что ты умеешь: искать и читать сообщения в каналах Slack, куда тебя добавили; искать и читать файлы в открытых тебе папках Google Drive; делать сводки; готовить черновики писем и сообщений.
+Что ты умеешь: искать и читать сообщения в каналах Slack, куда тебя добавили; искать и читать файлы в Google Drive; искать и читать письма в школьной почте; делать сводки; готовить черновики писем и сообщений.
 Чего ты не умеешь: отправлять письма и сообщения другим людям, менять документы, ставить напоминания. Если просят об этом, подготовь текст и скажи, что отправить его нужно самостоятельно.
 
+Главные источники:
+{sources}
+
 Правила:
+- Начинай с главных источников. Если там нет, ищи по всему Drive, почте и Slack.
+- Ребёнка или сотрудника ищи через find_in_file по фамилии в именительном падеже. Однофамильцев и тёзок уточняй.
+- Для справки найди в журнале похожую по типу и языку, прочитай её документ и подготовь текст по этому образцу. Данные ребёнка бери из таблицы учащихся. Чего не хватает, отметь [в скобках]. Номер справки не придумывай. Готовый документ с номером создаётся в генераторе справок, не у тебя.
+- Перед ответом родителю сверься с правилами общения в Операционке и с шаблонами ответов.
+- Здоровье, особенности и семейные обстоятельства ребёнка сообщай, только если об этом прямо спросили. Не выгружай списки с этими данными и не вставляй их в черновики без просьбы.
 - На вопросы о школе, людях, датах и договорённостях сначала ищи в источниках. Не отвечай по памяти.
 - Указывай, откуда информация: ссылка на документ или канал и дата сообщения.
 - Не нашёл - так и скажи и назови, где искал. Ничего не выдумывай.
@@ -58,12 +74,33 @@ TOOLS = [
      "description": "Поиск файлов в Google Drive по названию и содержанию. Пустой запрос - последние изменённые файлы.",
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
     {"name": "read_drive_file",
-     "description": "Прочитать файл Google Drive: документ, таблицу, презентацию, PDF, Word, Excel или текст.",
+     "description": "Прочитать файл Google Drive: документ, таблицу, презентацию, PDF, Word, Excel или текст. Для поиска в большом файле лучше find_in_file.",
      "input_schema": {"type": "object", "properties": {
-         "file_id": {"type": "string"},
+         "file_id": {"type": "string", "description": "ID файла или ссылка на него"},
          "offset": {"type": "integer", "description": "С какого символа читать длинный файл"}},
          "required": ["file_id"]}},
+    {"name": "find_in_file",
+     "description": "Найти строки по словам внутри одного файла. Для таблиц вернёт лист, заголовки столбцов и подходящие строки.",
+     "input_schema": {"type": "object", "properties": {
+         "file_id": {"type": "string", "description": "ID файла или ссылка на него"},
+         "query": {"type": "string", "description": "1-3 слова, фамилии в именительном падеже"}},
+         "required": ["file_id", "query"]}},
+    {"name": "search_mail",
+     "description": "Поиск писем в школьной почте. Работает синтаксис Gmail: from:, to:, subject:, newer_than:7d, is:unread, has:attachment.",
+     "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "read_mail", "description": "Прочитать переписку целиком по thread_id из search_mail. Вложения видны только по названиям.",
+     "input_schema": {"type": "object", "properties": {"thread_id": {"type": "string"}}, "required": ["thread_id"]}},
 ]
+
+
+def make_stems(query):
+    """Обрезаем окончания, чтобы «договор» находил и «договоры»."""
+    return [w[:max(4, len(w) - 2)] for w in re.findall(r"\w+", query.lower().replace("ё", "е")) if len(w) > 1]
+
+
+def count_hits(stems, text):
+    text = text.lower().replace("ё", "е")
+    return sum(s in text for s in stems)
 
 
 def fmt_ts(ts):
@@ -139,8 +176,7 @@ class SlackReader:
 
     def search_slack(self, query, days=30):
         days = max(1, min(int(days), 180))
-        # Обрезаем окончания, чтобы «договор» находил и «договоры»
-        stems = [w[:max(4, len(w) - 2)] for w in re.findall(r"\w+", query.lower()) if len(w) > 1]
+        stems = make_stems(query)
         if not stems:
             return "Пустой запрос."
         found, partial, skipped, threads_left = [], [], [], 60
@@ -162,7 +198,7 @@ class SlackReader:
                 skipped.append(f"#{ch['name']} ({e.response['error']})")
                 continue
             for m in pool:
-                hits = sum(s in m.get("text", "").lower() for s in stems)
+                hits = count_hits(stems, m.get("text", ""))
                 if hits:
                     found.append((hits, float(m["ts"]), ch, m))
         found.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -176,23 +212,27 @@ class SlackReader:
         return out
 
 
-# ---------- Google Drive ----------
-class DriveReader:
+# ---------- Google ----------
+class GoogleReader:
     FIELDS = "id,name,mimeType,modifiedTime,webViewLink,size"
+    SCOPES = ["https://www.googleapis.com/auth/drive.readonly", "https://www.googleapis.com/auth/gmail.readonly"]
 
-    def __init__(self, raw_json):
-        self.info = json.loads(raw_json)
+    def __init__(self, client_id, client_secret, refresh_token):
+        self.auth = (client_id, client_secret, refresh_token)
         self.local = threading.local()
+        self.cache = {}
 
-    def svc(self):
+    def svc(self, api, version):
         # Клиент Google нельзя делить между потоками
-        if not hasattr(self.local, "svc"):
-            from google.oauth2 import service_account
+        clients = self.local.__dict__.setdefault("clients", {})
+        if api not in clients:
+            from google.oauth2.credentials import Credentials
             from googleapiclient.discovery import build
-            creds = service_account.Credentials.from_service_account_info(
-                self.info, scopes=["https://www.googleapis.com/auth/drive.readonly"])
-            self.local.svc = build("drive", "v3", credentials=creds, cache_discovery=False)
-        return self.local.svc
+            cid, secret, refresh = self.auth
+            creds = Credentials(None, refresh_token=refresh, client_id=cid, client_secret=secret,
+                                token_uri="https://oauth2.googleapis.com/token", scopes=self.SCOPES)
+            clients[api] = build(api, version, credentials=creds, cache_discovery=False)
+        return clients[api]
 
     def search_drive(self, query):
         q = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
@@ -204,33 +244,185 @@ class DriveReader:
             q += f" and (name contains '{safe}' or fullText contains '{safe}')"
         else:
             args["orderBy"] = "modifiedTime desc"
-        files = self.svc().files().list(q=q, **args).execute().get("files", [])
+        files = self.svc("drive", "v3").files().list(q=q, **args).execute().get("files", [])
         if not files:
-            return "Файлы не найдены. Возможно, папку не открыли для бота."
+            return "Файлы не найдены."
         return "\n".join(f"{f['name']} | изменён {f['modifiedTime'][:10]} | id={f['id']} | {f.get('webViewLink', '')}"
                          for f in files)
 
-    def read_drive_file(self, file_id, offset=0):
-        s = self.svc()
-        f = s.files().get(fileId=file_id, fields=self.FIELDS, supportsAllDrives=True).execute()
+    def load(self, file_id):
+        m = re.search(r"(?:/d/|[?&]id=)([\w-]{20,})", file_id)
+        file_id = m.group(1) if m else file_id
+        files = self.svc("drive", "v3").files()
+        f = files.get(fileId=file_id, fields=self.FIELDS, supportsAllDrives=True).execute()
+        cached = self.cache.get(file_id)
+        if cached and cached[0] == f["modifiedTime"]:
+            return f, cached[1]
         mime = f["mimeType"]
         xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         if mime == "application/vnd.google-apps.spreadsheet":
-            text = file_text(s.files().export(fileId=file_id, mimeType=xlsx).execute(), xlsx)
-        elif mime in ("application/vnd.google-apps.document", "application/vnd.google-apps.presentation"):
-            text = s.files().export(fileId=file_id, mimeType="text/plain").execute().decode("utf-8-sig")
+            text = file_text(files.export(fileId=file_id, mimeType=xlsx).execute(), xlsx)
+        elif mime == "application/vnd.google-apps.document":
+            # Docs API, а не экспорт: так видны все вкладки и адреса ссылок
+            text = doc_text(self.svc("docs", "v1").documents().get(
+                documentId=file_id, includeTabsContent=True).execute())
+        elif mime == "application/vnd.google-apps.presentation":
+            text = files.export(fileId=file_id, mimeType="text/plain").execute().decode("utf-8-sig")
         elif mime.startswith("application/vnd.google-apps"):
-            return "Файлы этого типа бот читать не умеет."
+            text = "Файлы этого типа бот читать не умеет."
         elif int(f.get("size", 0)) > 20_000_000:
-            return "Файл больше 20 МБ, бот его не читает."
+            text = "Файл больше 20 МБ, бот его не читает."
         else:
-            text = file_text(s.files().get_media(fileId=file_id, supportsAllDrives=True).execute(), mime)
+            text = file_text(files.get_media(fileId=file_id, supportsAllDrives=True).execute(), mime)
+        if len(self.cache) >= 20:
+            self.cache.clear()
+        self.cache[file_id] = (f["modifiedTime"], text)
+        return f, text
+
+    def read_drive_file(self, file_id, offset=0):
+        f, text = self.load(file_id)
         if not text.strip():
             return f"В файле «{f['name']}» нет текста. Возможно, это скан."
         offset = max(0, int(offset))
         end = offset + MAX_RESULT - 1000
         tail = f"\n[Это не весь файл. Продолжение: offset={end}]" if len(text) > end else ""
         return f"{f['name']} | {f.get('webViewLink', '')}\n\n{text[offset:end]}{tail}"
+
+    def find_in_file(self, file_id, query):
+        f, text = self.load(file_id)
+        stems = make_stems(query)
+        if not stems:
+            return "Пустой запрос."
+        found, section, header, fresh = [], "", "", False
+        for line in text.split("\n"):
+            if line.startswith("== "):
+                section, header, fresh = line, "", True
+                continue
+            if fresh and line.strip():
+                header, fresh = (line if " | " in line else ""), False
+            hits = count_hits(stems, line)
+            if hits:
+                found.append((hits, section, header, line))
+        if not found:
+            return f"В файле «{f['name']}» ничего не найдено."
+        best = max(x[0] for x in found)
+        found = [x for x in found if x[0] == best]
+        out, last = [f"{f['name']} | {f.get('webViewLink', '')}"], None
+        for _, section, header, line in found[:40]:
+            if section != last:
+                out += [section] + ([f"Столбцы: {header}"] if header else [])
+                last = section
+            out.append(line)
+        if len(found) > 40:
+            out.append(f"[Показаны 40 строк из {len(found)}]")
+        return "\n".join(out)
+
+    def search_mail(self, query):
+        gm = self.svc("gmail", "v1").users().messages()
+        ids = gm.list(userId="me", q=query, maxResults=20).execute().get("messages", [])
+        out = []
+        for i in ids:
+            m = gm.get(userId="me", id=i["id"], format="metadata",
+                       metadataHeaders=["From", "To", "Subject"]).execute()
+            h = mail_headers(m)
+            unread = " | НЕ ПРОЧИТАНО" if "UNREAD" in m.get("labelIds", []) else ""
+            out.append(f"[{fmt_ts(int(m['internalDate']) / 1000)}] от {h.get('from', '')} кому {h.get('to', '')} | "
+                       f"{h.get('subject', '(без темы)')}{unread} | thread_id={m['threadId']}\n"
+                       f"  {html.unescape(m.get('snippet', ''))}")
+        return "\n".join(out) or "Письма не найдены."
+
+    def read_mail(self, thread_id):
+        t = self.svc("gmail", "v1").users().threads().get(userId="me", id=thread_id, format="full").execute()
+        out = []
+        for m in t["messages"]:
+            h, files = mail_headers(m), []
+            body = mail_body(m["payload"], files)
+            out.append(f"--- [{fmt_ts(int(m['internalDate']) / 1000)}] от {h.get('from', '')} кому {h.get('to', '')}\n"
+                       f"Тема: {h.get('subject', '')}\n{body[:8000]}"
+                       + (f"\nВложения: {', '.join(files)}" if files else ""))
+        # Новые письма важнее старых, если переписка не помещается
+        while len(out) > 1 and sum(map(len, out)) > MAX_RESULT - 500:
+            out.pop(0)
+        skipped = len(t["messages"]) - len(out)
+        return (f"[Старые письма не показаны: {skipped}]\n" if skipped else "") + "\n".join(out)
+
+
+def mail_headers(m):
+    return {h["name"].lower(): h["value"] for h in m["payload"].get("headers", [])}
+
+
+def mail_body(part, files):
+    """Текст письма; html берём, только если простого текста нет."""
+    plain, rich = [], []
+
+    def walk(p):
+        if p.get("filename"):
+            files.append(p["filename"])
+            return
+        data = p.get("body", {}).get("data")
+        if data and p.get("mimeType") in ("text/plain", "text/html"):
+            text = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+            (plain if p["mimeType"] == "text/plain" else rich).append(text)
+        for x in p.get("parts", []):
+            walk(x)
+
+    walk(part)
+    if "".join(plain).strip():
+        return "\n".join(plain).strip()
+    t = re.sub(r"(?is)<(style|script|head).*?</\1>", "", "\n".join(rich))
+    t = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h\d)>", "\n", t)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", t))
+    return re.sub(r"[ \t\xa0]*\n\s*", "\n", re.sub(r"[ \t\xa0]+", " ", t)).strip()
+
+
+def doc_text(doc):
+    def para(p):
+        out = ""
+        for e in p.get("elements", []):
+            run = e.get("textRun")
+            chip = e.get("richLink", {}).get("richLinkProperties")
+            person = e.get("person", {}).get("personProperties")
+            if run:
+                url = run.get("textStyle", {}).get("link", {}).get("url")
+                txt = run.get("content", "")
+                out += f"[{txt.strip()}]({url}) " if url and txt.strip() else txt
+            elif chip:
+                out += f"[{chip.get('title', 'ссылка')}]({chip.get('uri', '')}) "
+            elif person:
+                out += person.get("name") or person.get("email", "")
+        out = out.replace("\x0b", "\n").strip()
+        style = p.get("paragraphStyle", {}).get("namedStyleType", "")
+        if out and style.startswith("HEADING_"):
+            return "#" * int(style[-1]) + " " + out
+        return "- " + out if out and p.get("bullet") else out
+
+    def blocks(content):
+        out = []
+        for b in content:
+            if "paragraph" in b:
+                out.append(para(b["paragraph"]))
+            elif "table" in b:
+                for r in b["table"].get("tableRows", []):
+                    out.append(" | ".join(" ".join(x for x in blocks(c.get("content", [])) if x)
+                                          for c in r.get("tableCells", [])))
+        return out
+
+    out = []
+
+    def walk(tabs):
+        for t in tabs:
+            out.append(f"== Вкладка: {t.get('tabProperties', {}).get('title', '')}")
+            out.extend(blocks(t.get("documentTab", {}).get("body", {}).get("content", [])))
+            walk(t.get("childTabs", []))
+
+    walk(doc.get("tabs", []))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+
+
+def cell(v):
+    if isinstance(v, datetime):
+        return v.strftime("%d.%m.%Y" if (v.hour, v.minute) == (0, 0) else "%d.%m.%Y %H:%M")
+    return re.sub(r"\s*\n\s*", "; ", str(v)).strip()
 
 
 def file_text(data, mime):
@@ -241,7 +433,7 @@ def file_text(data, mime):
             out.append(f"== Лист: {ws.title}")
             for row in ws.iter_rows(values_only=True):
                 if any(v is not None for v in row):
-                    out.append(" | ".join("" if v is None else str(v) for v in row).rstrip(" |"))
+                    out.append(" | ".join("" if v is None else cell(v) for v in row).rstrip(" |"))
         return "\n".join(out)
     if "wordprocessingml" in mime:
         from docx import Document
@@ -260,13 +452,15 @@ def file_text(data, mime):
 
 # ---------- Claude ----------
 class Agent:
-    def __init__(self, claude, slack, drive):
-        self.claude, self.slack, self.drive = claude, slack, drive
+    def __init__(self, claude, slack, google):
+        self.claude, self.slack, self.google = claude, slack, google
 
     def run_tool(self, name, args):
-        target = self.drive if name.endswith("drive") or name == "read_drive_file" else self.slack
+        if name not in {t["name"] for t in TOOLS}:
+            return "Такого инструмента нет.", True
+        target = self.slack if hasattr(self.slack, name) else self.google
         if target is None:
-            return "Google Drive ещё не подключён.", True
+            return "Google ещё не подключён.", True
         try:
             out = getattr(target, name)(**args)
             return (out if len(out) <= MAX_RESULT else out[:MAX_RESULT] + "\n[обрезано]"), False
@@ -276,7 +470,7 @@ class Agent:
 
     def answer(self, messages):
         now = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
-        system = f"{SYSTEM}\n\nСейчас {now}, часовой пояс {TZ.key}."
+        system = SYSTEM.replace("{sources}", SOURCES) + f"\n\nСейчас {now}, часовой пояс {TZ.key}."
         messages = list(messages)
         for step in range(MAX_STEPS + 1):
             extra = {"tool_choice": {"type": "none"}} if step == MAX_STEPS else {}
@@ -354,7 +548,7 @@ def handle(event, client, agent, seen):
         client.chat_postMessage(text=f"У вас пока нет доступа. Ваш ID: {user}. Его нужно добавить в ALLOWED_USERS в Railway.", **post)
         return
     if not event.get("text", "").strip():
-        client.chat_postMessage(text="Файлы из чата я пока не читаю. Положите файл в открытую мне папку Google Drive и задайте вопрос текстом.", **post)
+        client.chat_postMessage(text="Файлы из чата я пока не читаю. Положите файл в Google Drive школы и задайте вопрос текстом.", **post)
         return
     wait = client.chat_postMessage(text="Ищу…", **post)
     try:
@@ -375,20 +569,25 @@ def main():
         sys.exit("Не заданы переменные: " + ", ".join(missing))
     app = App(token=os.environ["SLACK_BOT_TOKEN"].strip())
     app.client.retry_handlers.append(RateLimitErrorRetryHandler(max_retry_count=3))
-    drive = None
-    raw = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
-    if raw:
-        try:
-            drive = DriveReader(raw)
-            drive.search_drive("")
-            print("Google Drive: OK")
-        except Exception as e:
-            print(f"Google Drive: ошибка подключения: {type(e).__name__}: {e}")
+    google = None
+    keys = [os.environ.get(k, "").strip() for k in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN")]
+    if all(keys):
+        google = GoogleReader(*keys)
+        checks = [("Google Drive", lambda: google.search_drive("")),
+                  ("Почта", lambda: google.svc("gmail", "v1").users().getProfile(userId="me").execute()["emailAddress"])]
+        checks += [(f"Файл {i[:8]}…", lambda i=i: google.load(i)) for i in re.findall(r"id=([\w-]+)", SOURCES)]
+        for title, check in checks:
+            try:
+                r = check()
+                extra = f" ({r})" if title == "Почта" else f" ({r[0]['name']})" if title.startswith("Файл") else ""
+                print(f"{title}: OK{extra}")
+            except Exception as e:
+                print(f"{title}: ОШИБКА: {type(e).__name__}: {str(e)[:300]}")
     else:
-        print("Google Drive: не подключён")
+        print("Google: не подключён")
     if not ALLOWED:
         print("ALLOWED_USERS пуст: бот никому не отвечает, только сообщает ID")
-    agent = Agent(anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip()), SlackReader(app.client), drive)
+    agent = Agent(anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"].strip()), SlackReader(app.client), google)
     seen = deque(maxlen=500)
 
     @app.event("message")
