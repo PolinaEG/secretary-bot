@@ -1,4 +1,8 @@
-"""Slack-помощник секретаря. Только читает Slack, Google Drive и почту, ничего не меняет."""
+"""Slack-помощник секретаря.
+
+Читает Slack, Google Drive и почту. Записывает только одно: новую справку по образцу
+из журнала и строку о ней в журнал, и только после подтверждения человеком.
+"""
 import base64
 import html
 import io
@@ -7,8 +11,10 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import anthropic
@@ -32,8 +38,8 @@ SOURCES = """- Операционка Свободной (id=1Fgo1jicdaw5nJRaPdQ
 
 SYSTEM = """Ты помощник секретаря школы. Отвечаешь в Slack, по-русски, на «вы», коротко и по делу.
 
-Что ты умеешь: искать и читать сообщения в каналах Slack, куда тебя добавили; искать и читать файлы в Google Drive; искать и читать письма в школьной почте; делать сводки; готовить черновики писем и сообщений.
-Чего ты не умеешь: отправлять письма и сообщения другим людям, менять документы, ставить напоминания. Если просят об этом, подготовь текст и скажи, что отправить его нужно самостоятельно.
+Что ты умеешь: искать и читать сообщения в каналах Slack, куда тебя добавили; искать и читать файлы в Google Drive; искать и читать письма в школьной почте; делать сводки; готовить черновики писем и сообщений; создавать справки и уведомления по образцам из журнала.
+Чего ты не умеешь: отправлять письма и сообщения другим людям, менять существующие документы, ставить напоминания. Если просят об этом, подготовь текст и скажи, что отправить его нужно самостоятельно.
 
 Главные источники:
 {sources}
@@ -41,7 +47,11 @@ SYSTEM = """Ты помощник секретаря школы. Отвечае�
 Правила:
 - Начинай с главных источников. Если там нет, ищи по всему Drive, почте и Slack.
 - Ребёнка или сотрудника ищи через find_in_file по фамилии в именительном падеже. Однофамильцев и тёзок уточняй.
-- Для справки найди в журнале похожую по типу и языку, прочитай её документ и подготовь текст по этому образцу. Данные ребёнка бери из таблицы учащихся. Чего не хватает, отметь [в скобках]. Номер справки не придумывай. Готовый документ с номером создаётся в генераторе справок, не у тебя.
+- Справка или уведомление создаётся в два шага:
+  1) Найди в журнале (find_in_file) последний документ того же типа и языка, прочитай его: это образец. Данные ребёнка возьми из таблицы учащихся. Вызови prepare_document. Проверь итоговый текст: имя, дата рождения, класс, дата выдачи, падежи, организация, подписант. От прошлого ребёнка не должно остаться ничего. Покажи человеку весь итоговый текст, назови образец и попроси подтвердить.
+  2) Когда человек в следующем сообщении подтвердил, вызови create_document и дай ссылки. Попросил правки - снова prepare_document и снова покажи текст.
+- Чего нет в источниках, спроси, а не додумывай. Организация («Лусамут Гителик», «Эду Бюро» или «Ховшит Академия») зависит от договора семьи, а не от класса: возьми её из прошлых документов этого ребёнка в журнале, а если их нет, спроси. Номер и дату договора, суммы, оценки и даты нарушений бери только у человека или из документов.
+- Созданный документ - черновик: напомни проверить и подписать. Родителю он сам не отправляется.
 - Перед ответом родителю сверься с правилами общения в Операционке и с шаблонами ответов.
 - Здоровье, особенности и семейные обстоятельства ребёнка сообщай, только если об этом прямо спросили. Не выгружай списки с этими данными и не вставляй их в черновики без просьбы.
 - На вопросы о школе, людях, датах и договорённостях сначала ищи в источниках. Не отвечай по памяти.
@@ -90,7 +100,30 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
     {"name": "read_mail", "description": "Прочитать переписку целиком по thread_id из search_mail. Вложения видны только по названиям.",
      "input_schema": {"type": "object", "properties": {"thread_id": {"type": "string"}}, "required": ["thread_id"]}},
+    {"name": "prepare_document",
+     "description": "Шаг 1: собрать текст новой справки или уведомления по образцу. Ничего не создаёт, возвращает итоговый текст для проверки. Номер подставляется сам.",
+     "input_schema": {"type": "object", "properties": {
+         "sample_id": {"type": "string", "description": "ID или ссылка на Google Docs образца из журнала справок"},
+         "student": {"type": "string", "description": "Фамилия и имя ребёнка"},
+         "group": {"type": "string", "description": "Класс, как в журнале"},
+         "doc_type": {"type": "string", "description": "Тип документа, как в журнале"},
+         "language": {"type": "string", "description": "ru, en или hy"},
+         "replacements": {"type": "array", "description": "Все замены: имя, дата рождения, дата выдачи, класс и остальное, что отличается. Номер не указывать. old - точный фрагмент из одного абзаца образца, лучше с соседними словами.",
+                          "items": {"type": "object", "properties": {"old": {"type": "string"}, "new": {"type": "string"}},
+                                    "required": ["old", "new"]}},
+         "organization": {"type": "string", "description": "Организация / директор, как в журнале"},
+         "parent": {"type": "string", "description": "Родитель / почта, если документ адресован ему"}},
+         "required": ["sample_id", "student", "group", "doc_type", "language", "replacements", "organization"]}},
+    {"name": "create_document",
+     "description": "Шаг 2: создать документ и PDF, подготовленные через prepare_document, и записать их в журнал. Работает только после того, как человек подтвердил текст новым сообщением.",
+     "input_schema": {"type": "object", "properties": {}}},
 ]
+JOURNAL_ID = "1tcTX4T1r8HVnN61ZeuUbT7C3XE4D9zrBRZ1oVvxBB8s"
+JOURNAL_SHEET = "'Журнал справок'"
+OUTPUT_FOLDER = "1fm7Pmgevfo18c5ioBuICG7ZNj65HLtlg"  # папка, куда складывает справки генератор
+OWN_FOLDER = "Справки от помощника"
+DOC = "application/vnd.google-apps.document"
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
 def make_stems(query):
@@ -215,12 +248,12 @@ class SlackReader:
 # ---------- Google ----------
 class GoogleReader:
     FIELDS = "id,name,mimeType,modifiedTime,webViewLink,size"
-    SCOPES = ["https://www.googleapis.com/auth/drive.readonly", "https://www.googleapis.com/auth/gmail.readonly"]
-
     def __init__(self, client_id, client_secret, refresh_token):
         self.auth = (client_id, client_secret, refresh_token)
         self.local = threading.local()
         self.cache = {}
+        self.pending = {}
+        self.lock = threading.Lock()
 
     def svc(self, api, version):
         # Клиент Google нельзя делить между потоками
@@ -230,7 +263,7 @@ class GoogleReader:
             from googleapiclient.discovery import build
             cid, secret, refresh = self.auth
             creds = Credentials(None, refresh_token=refresh, client_id=cid, client_secret=secret,
-                                token_uri="https://oauth2.googleapis.com/token", scopes=self.SCOPES)
+                                token_uri="https://oauth2.googleapis.com/token")
             clients[api] = build(api, version, credentials=creds, cache_discovery=False)
         return clients[api]
 
@@ -346,6 +379,153 @@ class GoogleReader:
         skipped = len(t["messages"]) - len(out)
         return (f"[Старые письма не показаны: {skipped}]\n" if skipped else "") + "\n".join(out)
 
+    # ----- создание справок -----
+    def can_write(self):
+        """Проверяет, выданы ли права на создание файлов и запись в журнал."""
+        import google.auth.transport.requests as tr
+        creds = self.svc("drive", "v3")._http.credentials
+        if not creds.valid:
+            creds.refresh(tr.Request())
+        data = urllib.parse.urlencode({"access_token": creds.token}).encode()
+        with urllib.request.urlopen("https://oauth2.googleapis.com/tokeninfo", data, timeout=20) as r:
+            scopes = r.read().decode()
+        return "auth/drive.file" in scopes and "auth/spreadsheets" in scopes
+
+    def journal(self):
+        return self.svc("sheets", "v4").spreadsheets().values().get(
+            spreadsheetId=JOURNAL_ID, range=f"{JOURNAL_SHEET}!A2:L").execute().get("values", [])
+
+    @staticmethod
+    def next_number(rows):
+        year = datetime.now(TZ).year
+        used = [int(m.group(1)) for r in rows if len(r) > 1
+                for m in [re.fullmatch(rf"LS-{year}-(\d+)", str(r[1]).strip())] if m]
+        return f"LS-{year}-{max(used, default=0) + 1:04d}"
+
+    def prepare_document(self, ctx, sample_id, student, group, doc_type, language, replacements, organization, parent=""):
+        m = re.search(r"/d/([\w-]{20,})", sample_id)
+        sample_id = m.group(1) if m else sample_id
+        rows = self.journal()
+        row = next((r for r in rows if len(r) > 7 and sample_id in r[7]), None)
+        if row is None:
+            return "Этого документа нет в журнале справок. Образцом может быть только документ из журнала."
+        _, text = self.load(sample_id)
+        pairs, problems = [], []
+        for x in sorted(replacements, key=lambda x: -len(x["old"])):
+            old, new = x["old"], x["new"]
+            if old == new:
+                continue
+            if len(old.strip()) < 3 or "\n" in old or "\n" in new:
+                problems.append(f"«{old}»: нужен фрагмент от 3 символов внутри одного абзаца")
+            elif old not in text:
+                problems.append(f"«{old}»: такого текста в образце нет")
+            else:
+                pairs.append((old, new))
+        if problems:
+            return "Ничего не подготовлено. Исправь замены:\n" + "\n".join(problems)
+        old_number, number = str(row[1]).strip(), self.next_number(rows)
+        final = apply_pairs(text, pairs + [(old_number, number)])
+        words = lambda s: {w for w in re.findall(r"\w{3,}", s.lower().replace("ё", "е"))}
+        # Если ребёнок другой, имени прошлого в тексте быть не должно
+        left = [w for w in words(str(row[2])) - words(student) if w in words(final)]
+        # Подписант может быть однофамильцем ребёнка
+        left = [w for w in left if w not in words(organization)]
+        if left:
+            return "Ничего не подготовлено. От прошлого ребёнка осталось: " + ", ".join(left) + ". Добавь замены."
+        self.pending[ctx["channel"]] = dict(
+            turn=ctx["turn"], at=time.time(), sample=sample_id, pairs=pairs, old_number=old_number, by=ctx["name"],
+            student=student, group=group, type=doc_type, lang=language, org=organization, parent=parent)
+        dates = r"\d{1,2}[./]\d{1,2}[./]\d{2,4}|\d{1,2} [а-я]+ \d{4}"
+        same = sorted(set(re.findall(dates, text)) & set(re.findall(dates, final)))
+        note = f"\n[Проверь даты, оставшиеся как в образце: {', '.join(same)}]" if same else ""
+        return f"Подготовлено, ещё не создано. Покажи человеку этот текст и попроси подтвердить:\n\n{final}\n{note}"
+
+    def create_document(self, ctx):
+        with self.lock:
+            p = self.pending.get(ctx["channel"])
+            if not p or time.time() - p["at"] > 7200:
+                return "Нет подготовленного документа. Сначала prepare_document."
+            if p["turn"] == ctx["turn"]:
+                return "Сначала покажи текст человеку и дождись его подтверждения следующим сообщением."
+            files = self.svc("drive", "v3").files()
+            number = self.next_number(self.journal())
+            made = []
+            try:
+                body = {"name": f"{number} — {p['student']} — {p['type']}", "mimeType": DOC}
+                doc = self.new_file(p["sample"], body)
+                made.append(doc["id"])
+                self.svc("docs", "v1").documents().batchUpdate(documentId=doc["id"], body={"requests": [
+                    {"replaceAllText": {"containsText": {"text": a, "matchCase": True}, "replaceText": b}}
+                    for a, b in p["pairs"] + [(p["old_number"], number)]]}).execute()
+                text = doc_text(self.svc("docs", "v1").documents().get(
+                    documentId=doc["id"], includeTabsContent=True).execute())
+                if number not in text and p["old_number"] in text:
+                    raise RuntimeError("номер в документе не заменился")
+                from googleapiclient.http import MediaIoBaseUpload
+                pdf_bytes = files.export(fileId=doc["id"], mimeType="application/pdf").execute()
+                pdf = files.create(body={"name": body["name"] + ".pdf", "parents": doc["parents"]},
+                                   media_body=MediaIoBaseUpload(io.BytesIO(pdf_bytes), "application/pdf"),
+                                   fields="id,webViewLink", supportsAllDrives=True).execute()
+                made.append(pdf["id"])
+                values = [datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M:%S"), number, p["student"], p["group"],
+                          p["type"], p["lang"], f"Помощник секретаря / {p['by']}", doc["webViewLink"], pdf["webViewLink"],
+                          "Черновик — проверить и подписать", p["org"], p["parent"]]
+                self.svc("sheets", "v4").spreadsheets().values().append(
+                    spreadsheetId=JOURNAL_ID, range=f"{JOURNAL_SHEET}!A:L", valueInputOption="USER_ENTERED",
+                    insertDataOption="INSERT_ROWS",
+                    body={"values": [["'" + v if v[:1] in "=+-@" and v else v for v in values]]}).execute()
+            except Exception:
+                for i in made:  # не оставляем справок без записи в журнале
+                    try:
+                        files.update(fileId=i, body={"trashed": True}, supportsAllDrives=True).execute()
+                    except Exception as e:
+                        print(f"Не удалось убрать файл {i}: {type(e).__name__}")
+                raise
+            self.pending.pop(ctx["channel"], None)
+            twice = sum(len(r) > 1 and r[1] == number for r in self.journal()) > 1
+            return (f"Создано: {number}\nGoogle Docs: {doc['webViewLink']}\nPDF: {pdf['webViewLink']}\n"
+                    "Запись в журнал добавлена. Документ - черновик: проверить и подписать. "
+                    "Если документ поправят, PDF нужно скачать заново.\n\nТекст документа:\n" + text
+                    + (f"\nВНИМАНИЕ: номер {number} в журнале встречается дважды, предупреди человека." if twice else ""))
+
+    def new_file(self, sample, body):
+        """Копия образца; если Google не даёт копировать с нашими правами, то через экспорт в Word."""
+        from googleapiclient.errors import HttpError
+        from googleapiclient.http import MediaIoBaseUpload
+        files = self.svc("drive", "v3").files()
+        opts = dict(fields="id,webViewLink,parents", supportsAllDrives=True)
+        denied = lambda e: e.resp.status in (403, 404)
+
+        def make(parent):
+            b = {**body, "parents": [parent]}
+            try:
+                return files.copy(fileId=sample, body=b, **opts).execute()
+            except HttpError as e:
+                if not denied(e):
+                    raise
+            data = files.export(fileId=sample, mimeType=DOCX).execute()
+            return files.create(body=b, media_body=MediaIoBaseUpload(io.BytesIO(data), DOCX), **opts).execute()
+
+        try:
+            doc = make(OUTPUT_FOLDER)
+        except HttpError as e:
+            if not denied(e):
+                raise
+            q = (f"name = '{OWN_FOLDER}' and mimeType = 'application/vnd.google-apps.folder' "
+                 "and trashed = false and 'me' in owners")
+            found = files.list(q=q, fields="files(id)").execute().get("files", [])
+            folder = found[0]["id"] if found else files.create(body={
+                "name": OWN_FOLDER, "mimeType": "application/vnd.google-apps.folder"}, fields="id").execute()["id"]
+            doc = make(folder)
+        doc.setdefault("parents", [])
+        return doc
+
+
+def apply_pairs(text, pairs):
+    for a, b in pairs:
+        text = text.replace(a, b)
+    return text
+
 
 def mail_headers(m):
     return {h["name"].lower(): h["value"] for h in m["payload"].get("headers", [])}
@@ -455,20 +635,21 @@ class Agent:
     def __init__(self, claude, slack, google):
         self.claude, self.slack, self.google = claude, slack, google
 
-    def run_tool(self, name, args):
+    def run_tool(self, name, args, ctx=None):
         if name not in {t["name"] for t in TOOLS}:
             return "Такого инструмента нет.", True
         target = self.slack if hasattr(self.slack, name) else self.google
         if target is None:
             return "Google ещё не подключён.", True
         try:
+            args = {**args, "ctx": ctx} if name in ("prepare_document", "create_document") else args
             out = getattr(target, name)(**args)
             return (out if len(out) <= MAX_RESULT else out[:MAX_RESULT] + "\n[обрезано]"), False
         except Exception as e:
             print(f"Tool error {name}: {type(e).__name__}: {e}")
             return f"Ошибка: {type(e).__name__}: {str(e)[:300]}", True
 
-    def answer(self, messages):
+    def answer(self, messages, ctx=None):
         now = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
         system = SYSTEM.replace("{sources}", SOURCES) + f"\n\nСейчас {now}, часовой пояс {TZ.key}."
         messages = list(messages)
@@ -483,7 +664,7 @@ class Agent:
             results = []
             for b in r.content:
                 if b.type == "tool_use":
-                    out, err = self.run_tool(b.name, b.input)
+                    out, err = self.run_tool(b.name, b.input, ctx)
                     results.append({"type": "tool_result", "tool_use_id": b.id, "content": out, "is_error": err})
             messages.append({"role": "user", "content": results})
         return "Не получилось завершить поиск. Попробуйте сузить вопрос."
@@ -552,7 +733,8 @@ def handle(event, client, agent, seen):
         return
     wait = client.chat_postMessage(text="Ищу…", **post)
     try:
-        text = to_slack(agent.answer(build_history(client, event)))
+        ctx = {"channel": channel, "turn": event["ts"], "name": agent.slack.name(user)}
+        text = to_slack(agent.answer(build_history(client, event), ctx))
     except Exception as e:
         print(f"Error: {type(e).__name__}: {e}")
         text = explain(e)
@@ -583,6 +765,10 @@ def main():
                 print(f"{title}: OK{extra}")
             except Exception as e:
                 print(f"{title}: ОШИБКА: {type(e).__name__}: {str(e)[:300]}")
+        try:
+            print("Создание справок: " + ("OK" if google.can_write() else "нет прав, нужен новый GOOGLE_REFRESH_TOKEN"))
+        except Exception as e:
+            print(f"Создание справок: ОШИБКА: {type(e).__name__}: {str(e)[:300]}")
     else:
         print("Google: не подключён")
     if not ALLOWED:
